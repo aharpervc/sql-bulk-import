@@ -240,6 +240,22 @@ RSpec.describe SQLBulkImport do
       trap 'USR1', previous_handler
     end
 
+    it 'stops promptly on Ctrl-C when no other Ruby threads are left to receive it' do
+      previous_handler = trap 'INT', 'DEFAULT' # RSpec's own handler does not raise
+      thread = Thread.new do
+        sleep 0.5
+        Process.kill 'INT', Process.pid
+      end
+
+      duration = elapsed { expect { import_csv 'interrupted.csv', content }.to raise_error(Interrupt) }
+
+      thread.join
+      expect(duration).to be < 1.5
+      expect(export_csv('interrupted')).to eq "a,b\nold,data\n"
+    ensure
+      trap 'INT', previous_handler
+    end
+
     it 'finishes first when interrupts are deferred' do
       thread = Thread.new do
         Thread.current.report_on_exception = false

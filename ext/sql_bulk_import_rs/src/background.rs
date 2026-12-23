@@ -20,6 +20,13 @@ use tokio_util::sync::CancellationToken;
 /// immediately, but could be stuck in a system call such as reading from a pipe.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often to return to Ruby while waiting, even without an interrupt.
+///
+/// Before Ruby 3.3, signals are passed on by whichever Ruby thread is idle, or by a helper thread that
+/// Ruby starts for a blocking call if there are no other threads. If the others finish during the
+/// call then nothing does, and Ctrl-C would be ignored, until another call starts the helper.
+const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
 struct State<T> {
     result: Option<Result<T, String>>,
     interrupted: bool,
@@ -93,8 +100,8 @@ pub async fn cancellable<T>(
     }
 }
 
-/// Handles pending interrupts, then waits until there is a result or another interrupt. Returns an
-/// error if handling an interrupt raised one.
+/// Handles pending interrupts, then waits for a result or another interrupt, but not indefinitely.
+/// Returns an error if handling an interrupt raised one.
 fn wait_for_change<T>(shared: &Shared<T>) -> Result<(), magnus::Error> {
     let data = shared as *const Shared<T> as *mut c_void;
 
@@ -121,9 +128,11 @@ fn wait_until_stopped<T>(shared: &Shared<T>) {
 
 unsafe extern "C" fn wait<T>(data: *mut c_void) -> *mut c_void {
     let shared = unsafe { &*(data as *const Shared<T>) };
-    let mut state = shared
+    let (mut state, _) = shared
         .changed
-        .wait_while(shared.lock(), |state| state.result.is_none() && !state.interrupted)
+        .wait_timeout_while(shared.lock(), SIGNAL_CHECK_INTERVAL, |state| {
+            state.result.is_none() && !state.interrupted
+        })
         .unwrap_or_else(PoisonError::into_inner);
     state.interrupted = false;
     null_mut()
