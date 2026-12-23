@@ -90,6 +90,6 @@ def export_csv(table_name)
   Dir.mktmpdir do |dir|
     path = File.join(dir, 'export.csv')
     SQLBulkImport.export_csv_file table_name, path
-    File.read path
+    File.read path, encoding: 'UTF-8'
   end
 end
