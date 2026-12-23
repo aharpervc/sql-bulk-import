@@ -6,7 +6,11 @@ require 'debug'
 
 RSpec.describe SQLBulkImport do
   it 'has a version number' do
-    expect(SQLBulkImport::VERSION).not_to be_nil
+    # Bundler loads the version itself through the gemspec, so check without it
+    script = "require './lib/sql-bulk-import'; print SQLBulkImport::VERSION"
+    output, = Bundler.with_unbundled_env { Open3.capture2e(RbConfig.ruby, '-e', script) }
+
+    expect(output).to eq SQLBulkImport::VERSION
   end
 
   it 'imports/exports to/from a database table' do
