@@ -4,6 +4,7 @@ use std::{
     any::Any,
     collections::HashSet,
     error::Error,
+    fs::File,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
 };
@@ -17,8 +18,12 @@ use tokio_util::compat::Compat;
 
 const DEFAULT_PORT: &str = "1433";
 const MAX_IDENTIFIER_LENGTH: usize = 128;
+const MAX_COLUMNS: usize = 1024;
+const STAGING_TABLE: &str = "#sql_bulk_import";
 
-async fn create_database_connection() -> Result<Client<Compat<TcpStream>>, Box<dyn Error>> {
+type DatabaseClient = Client<Compat<TcpStream>>;
+
+async fn create_database_connection() -> Result<DatabaseClient, Box<dyn Error>> {
     let mut config = Config::new();
     config.host("localhost");
     config.port(DEFAULT_PORT.parse::<u16>()?);
@@ -57,26 +62,55 @@ async fn import_csv_file(path: String, reset_table: bool) -> Result<String, Box<
     let column_names = column_names(csv_reader.headers()?)?;
     let mut client = create_database_connection().await?;
 
-    if reset_table {
-        let drop_table_statement = format!("drop table if exists [{}]", safe_table_name);
-        client.simple_query(&drop_table_statement).await?;
+    if !reset_table {
+        check_table_does_not_exist(&mut client, &safe_table_name).await?;
     }
+    load_staging_table(&mut client, &mut csv_reader, column_names.len()).await?;
+    create_table_from_staging(&mut client, &safe_table_name, &column_names, reset_table).await?;
+    execute(&mut client, "commit transaction").await?;
 
-    let column_definitions: Vec<String> = column_names
-        .iter()
-        .map(|name| format!("[{name}] nvarchar(max) null"))
+    Ok(safe_table_name)
+}
+
+/// Runs statements to completion, so that errors from any of them are reported
+async fn execute(client: &mut DatabaseClient, sql: &str) -> Result<(), Box<dyn Error>> {
+    client.simple_query(sql).await?.into_results().await?;
+    Ok(())
+}
+
+/// Fails early, rather than after loading all the data. Creating the table checks this again.
+async fn check_table_does_not_exist(client: &mut DatabaseClient, table_name: &str) -> Result<(), Box<dyn Error>> {
+    execute(client, &format!(
+        "if object_id(N'[{table_name}]') is not null
+            raiserror(N'There is already an object named ''%s'' in the database.', 16, 1, N'{table_name}')"
+    )).await
+}
+
+/// Loads the CSV records into a temporary table.
+///
+/// SQL Server drops the table when the connection ends for any reason, so failures leave nothing
+/// behind. Its columns have placeholder names because tiberius does not quote column names, which
+/// fails for reserved words.
+async fn load_staging_table(
+    client: &mut DatabaseClient,
+    csv_reader: &mut Reader<File>,
+    column_count: usize,
+) -> Result<(), Box<dyn Error>> {
+    let numbered = has_row_numbers(column_count);
+    let row_number = numbered.then(|| "row_number bigint not null primary key".to_string());
+    let column_definitions: Vec<String> = row_number
+        .into_iter()
+        .chain((1..=column_count).map(|i| format!("c{i} nvarchar(max) collate database_default null")))
         .collect();
-    let create_table_statement = format!(
-        "create table [{}] ({})",
-        safe_table_name,
-        column_definitions.join(", ")
-    );
-    client.simple_query(&create_table_statement).await?;
+    execute(client, &format!("create table {STAGING_TABLE} ({})", column_definitions.join(", "))).await?;
 
-    let mut bulk_insert = client.bulk_insert(&safe_table_name).await?;
-    for result in csv_reader.records() {
+    let mut bulk_insert = client.bulk_insert(STAGING_TABLE).await?;
+    for (row_number, result) in (1i64..).zip(csv_reader.records()) {
         let record = result?;
         let mut token_row = TokenRow::new();
+        if numbered {
+            token_row.push(ColumnData::I64(Some(row_number)));
+        }
         for field in &record {
             if field.is_empty() {
                 token_row.push(ColumnData::String(None));
@@ -86,10 +120,54 @@ async fn import_csv_file(path: String, reset_table: bool) -> Result<String, Box<
         }
         bulk_insert.send(token_row).await?;
     }
-
     bulk_insert.finalize().await?;
 
-    Ok(safe_table_name)
+    Ok(())
+}
+
+/// Whether the staging table has room for an extra column to keep the rows in file order. SQL Server
+/// may otherwise return them in any order, as tempdb usually spreads them over several files.
+fn has_row_numbers(column_count: usize) -> bool {
+    column_count < MAX_COLUMNS
+}
+
+/// Creates the final table, replacing any existing one, in a transaction left open for the caller
+/// to commit. Until then the existing table is unaffected by any failure.
+async fn create_table_from_staging(
+    client: &mut DatabaseClient,
+    table_name: &str,
+    column_names: &[String],
+    reset_table: bool,
+) -> Result<(), Box<dyn Error>> {
+    let columns: Vec<String> = column_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("c{} as [{name}]", i + 1))
+        .collect();
+    let columns = columns.join(", ");
+    let drop_table = if reset_table {
+        format!("drop table if exists [{table_name}];")
+    } else {
+        String::new()
+    };
+
+    let order_by = if has_row_numbers(column_names.len()) { "order by row_number" } else { "" };
+
+    // The lock makes concurrent imports to the same table take turns, instead of conflicting
+    // between dropping and creating it.
+    //
+    // SQL Server ignores `order by` when inserting unless it affects which rows are selected, so
+    // the `top` is needed to keep the rows in file order.
+    execute(client, &format!(
+        "set xact_abort on;
+        begin transaction;
+        declare @lock int;
+        exec @lock = sp_getapplock @Resource = N'sql-bulk-import:{table_name}', @LockMode = 'Exclusive';
+        if @lock < 0 throw 50000, 'Could not get a lock to create the table', 1;
+        {drop_table}
+        select top ({}) {columns} into [{table_name}] from {STAGING_TABLE} {order_by} option (maxdop 1);",
+        i64::MAX
+    )).await
 }
 
 fn export_csv_file_blocking(table_name: String, file_path: String) -> Result<(), Box<dyn Error>> {

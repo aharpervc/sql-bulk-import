@@ -126,6 +126,54 @@ RSpec.describe SQLBulkImport do
       .to raise_error(RuntimeError, /longer than 128 characters/)
   end
 
+  describe 'replacing an existing table' do
+    before { import_csv 'existing.csv', "a,b\n1,2\n" }
+
+    {
+      'a row has the wrong number of fields' => "a,b\n3,4\n5\n",
+      'a row is not valid UTF-8' => "a,b\n3,caf\xE9\n".b,
+      'there are too many columns' => "#{(1..1025).map { |i| "c#{i}" }.join(',')}\n",
+    }.each do |reason, content|
+      it "keeps the existing table when #{reason}" do
+        expect { import_csv 'existing.csv', content }.to raise_error(RuntimeError)
+
+        expect(export_csv('existing')).to eq "a,b\n1,2\n"
+      end
+    end
+
+    it 'takes turns when imports to the same table run concurrently' do
+      contents = (1..6).map { |i| "a,b\n#{"#{i},#{i}\n" * 500}" }
+      contents.map { |content| Thread.new { import_csv 'existing.csv', content } }.each(&:join)
+
+      expect(contents).to include export_csv('existing')
+    end
+  end
+
+  it 'leaves no table behind when the import fails' do
+    execute_sql 'drop table if exists [failed_import]'
+
+    expect { import_csv 'failed_import.csv', "a,b\n1,2\n3\n", reset: false }.to raise_error(RuntimeError)
+    expect { import_csv 'failed_import.csv', "a,b\n1,2\n", reset: false }.not_to raise_error
+  end
+
+  it 'imports tables and columns named after reserved words' do
+    table_name = import_csv 'order.csv', "select,from,c1\n1,2,3\n"
+
+    expect(export_csv(table_name)).to eq "select,from,c1\n1,2,3\n"
+  end
+
+  it 'keeps rows in file order' do
+    content = "id\n#{(1..50_000).to_a.join("\n")}\n"
+
+    expect(export_csv(import_csv('row_order.csv', content)) == content).to be true
+  end
+
+  it 'imports the maximum number of columns' do
+    content = "#{(1..1024).map { |i| "c#{i}" }.join(',')}\n#{(['1'] * 1024).join(',')}\n"
+
+    expect(export_csv(import_csv('max_columns.csv', content)) == content).to be true
+  end
+
   describe 'exporting column types other than nvarchar' do
     {
       'tinyint' => %w[255 255],
