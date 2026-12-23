@@ -13,7 +13,7 @@ Gem::Specification.new do |s|
   s.require_paths = ['lib']
   s.extensions = ['ext/sql_bulk_import_rs/extconf.rb']
   s.metadata['rubygems_mfa_required'] = 'true'
-  s.required_ruby_version = '>= 2.7.8'
+  s.required_ruby_version = '>= 3.3'
 
   s.add_dependency 'rb_sys', '~> 0.9'
 end

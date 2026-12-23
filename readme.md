@@ -11,6 +11,11 @@
 
 A Ruby gem to bulk import CSV files to database tables
 
+### Requirements
+
+- Ruby 3.3, 3.4 or 4.0. Older versions no longer receive security updates and are not supported.
+- SQL Server 2016 or later, or 2017 for files with very long fields (see below).
+
 ### Usage
 
 ```ruby
@@ -40,6 +45,7 @@ Good to know:
 
 - Characters other than ASCII letters and digits in table and column names become underscores, so `a-b.csv` and `a_b.csv` import to the same table.
 - All columns are `nvarchar(max)`, and empty fields are imported as null.
+- Rows are inserted in file order, but SQL Server doesn't guarantee to return them in that order. If it matters, include a column to sort by.
 - An import either completes or leaves the database as it was, including when it is interrupted by a timeout or Ctrl-C. If the interrupt arrives just as the import is being committed, it can still raise after the import has succeeded.
 - Imports are staged in `tempdb`, which needs enough space for the data.
 - Files with fields longer than 32,767 characters need SQL Server 2017 or later, and at most 1,022 columns.
@@ -50,8 +56,9 @@ Good to know:
 Prerequisites:
 
 1. [Ruby](https://github.com/rbenv/rbenv?tab=readme-ov-file#installation)
-2. [Rust](https://rustup.rs)
-3. [Docker](https://docs.docker.com/desktop)
+2. [Rust](https://rustup.rs) 1.85 or later
+3. libclang, to generate the Ruby bindings: `sudo apt install libclang-dev` on Ubuntu, or `xcode-select --install` on macOS
+4. [Docker](https://docs.docker.com/desktop)
 
 Run these commands to get started:
 
