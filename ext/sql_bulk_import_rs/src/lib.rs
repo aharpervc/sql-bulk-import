@@ -2,7 +2,7 @@ mod csv_value;
 
 use std::{
     any::Any,
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     error::Error,
     fs::File,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -19,7 +19,11 @@ use tokio_util::compat::Compat;
 const DEFAULT_PORT: &str = "1433";
 const MAX_IDENTIFIER_LENGTH: usize = 128;
 const MAX_COLUMNS: usize = 1024;
+/// tiberius limits bulk loaded values to 65,535 bytes of UTF-16, even for nvarchar(max)
+const MAX_BULK_FIELD_LENGTH: usize = 32_767;
 const STAGING_TABLE: &str = "#sql_bulk_import";
+/// Columns the staging table has in addition to those from the CSV
+const STAGING_COLUMNS: usize = 2;
 
 type DatabaseClient = Client<Compat<TcpStream>>;
 
@@ -97,38 +101,122 @@ async fn load_staging_table(
     column_count: usize,
 ) -> Result<(), Box<dyn Error>> {
     let numbered = has_row_numbers(column_count);
-    let row_number = numbered.then(|| "row_number bigint not null primary key".to_string());
-    let column_definitions: Vec<String> = row_number
-        .into_iter()
-        .chain((1..=column_count).map(|i| format!("c{i} nvarchar(max) collate database_default null")))
+    let mut column_definitions: Vec<String> = (1..=column_count)
+        .map(|i| format!("c{i} nvarchar(max) collate database_default null"))
         .collect();
+    if numbered {
+        column_definitions.insert(0, "row_number bigint not null, part int not null".to_string());
+        column_definitions.push("primary key (row_number, part)".to_string());
+    }
     execute(client, &format!("create table {STAGING_TABLE} ({})", column_definitions.join(", "))).await?;
+
+    let mut split_columns = BTreeSet::new();
 
     let mut bulk_insert = client.bulk_insert(STAGING_TABLE).await?;
     for (row_number, result) in (1i64..).zip(csv_reader.records()) {
         let record = result?;
-        let mut token_row = TokenRow::new();
-        if numbered {
-            token_row.push(ColumnData::I64(Some(row_number)));
+        // Most rows are short enough in total that no field needs splitting
+        if record.as_slice().len() <= MAX_BULK_FIELD_LENGTH {
+            let row_id = numbered.then_some((row_number, 0));
+            bulk_insert.send(staging_row(row_id, record.iter().map(Some))).await?;
+            continue;
         }
-        for field in &record {
-            if field.is_empty() {
-                token_row.push(ColumnData::String(None));
-                continue;
+
+        let fields: Vec<Vec<&str>> = record.iter().map(split_field).collect();
+        let part_count = fields.iter().map(Vec::len).max().unwrap_or(1);
+
+        if part_count > 1 {
+            if !numbered {
+                return Err(format!(
+                    "Row {row_number} has a field longer than {MAX_BULK_FIELD_LENGTH} characters, \
+                    which is not supported with more than {} columns", MAX_COLUMNS - STAGING_COLUMNS
+                ).into());
             }
-            token_row.push(ColumnData::String(Some(field.to_string().into())));
+            split_columns.extend((1..).zip(&fields).filter(|(_, parts)| parts.len() > 1).map(|(i, _)| i));
         }
-        bulk_insert.send(token_row).await?;
+
+        for part in 0..part_count {
+            let row_id = numbered.then_some((row_number, part as i32));
+            let values = fields.iter().map(|parts| parts.get(part).copied());
+            bulk_insert.send(staging_row(row_id, values)).await?;
+        }
     }
     bulk_insert.finalize().await?;
 
+    if !split_columns.is_empty() {
+        join_split_fields(client, &split_columns).await?;
+    }
     Ok(())
 }
 
-/// Whether the staging table has room for an extra column to keep the rows in file order. SQL Server
-/// may otherwise return them in any order, as tempdb usually spreads them over several files.
+/// Builds a staging row from its row and part numbers, if used, and the CSV values. Empty values
+/// become null.
+fn staging_row<'a>(
+    row_id: Option<(i64, i32)>,
+    values: impl Iterator<Item = Option<&'a str>>,
+) -> TokenRow<'static> {
+    let mut row = TokenRow::new();
+    if let Some((row_number, part)) = row_id {
+        row.push(ColumnData::I64(Some(row_number)));
+        row.push(ColumnData::I32(Some(part)));
+    }
+    for value in values {
+        let value = value.filter(|value| !value.is_empty());
+        row.push(ColumnData::String(value.map(|value| value.to_string().into())));
+    }
+    row
+}
+
+/// Splits a field into parts short enough for tiberius to send
+fn split_field(field: &str) -> Vec<&str> {
+    // The UTF-16 length is never more than the UTF-8 length
+    if field.len() <= MAX_BULK_FIELD_LENGTH {
+        return vec![field];
+    }
+
+    let mut parts = vec![];
+    let mut start = 0;
+    let mut length = 0;
+    for (i, c) in field.char_indices() {
+        if length + c.len_utf16() > MAX_BULK_FIELD_LENGTH {
+            parts.push(&field[start..i]);
+            start = i;
+            length = 0;
+        }
+        length += c.len_utf16();
+    }
+    parts.push(&field[start..]);
+    parts
+}
+
+/// Joins fields that were split over several staging rows back together in the first of them
+async fn join_split_fields(client: &mut DatabaseClient, columns: &BTreeSet<usize>) -> Result<(), Box<dyn Error>> {
+    let assignments: Vec<String> = columns.iter().map(|i| format!("c{i} = joined.c{i}")).collect();
+    let joined_columns: Vec<String> = columns
+        .iter()
+        .map(|i| format!("string_agg(c{i}, N'') within group (order by part) as c{i}"))
+        .collect();
+
+    execute(client, &format!(
+        "update staging set {}
+        from {STAGING_TABLE} staging
+        join (
+            select row_number, {} from {STAGING_TABLE}
+            where row_number in (select row_number from {STAGING_TABLE} where part > 0)
+            group by row_number
+        ) joined on joined.row_number = staging.row_number
+        where staging.part = 0;
+        delete from {STAGING_TABLE} where part > 0;",
+        assignments.join(", "),
+        joined_columns.join(", ")
+    )).await
+}
+
+/// Whether the staging table has room for the extra columns that identify rows. They keep the rows in
+/// file order, which SQL Server may otherwise not do as tempdb usually spreads them over several
+/// files, and link the parts of long fields.
 fn has_row_numbers(column_count: usize) -> bool {
-    column_count < MAX_COLUMNS
+    column_count + STAGING_COLUMNS <= MAX_COLUMNS
 }
 
 /// Creates the final table, replacing any existing one, in a transaction left open for the caller

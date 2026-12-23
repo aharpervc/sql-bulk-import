@@ -174,6 +174,25 @@ RSpec.describe SQLBulkImport do
     expect(export_csv(import_csv('max_columns.csv', content)) == content).to be true
   end
 
+  it 'imports fields longer than tiberius can bulk load at once' do
+    content = CSV.generate(row_sep: "\n") do |csv|
+      csv << %w[a b c]
+      csv << ['before', nil, 'x']
+      csv << ['y' * 32_767, 'z' * 32_768, 'short']
+      # Characters outside the basic plane take two UTF-16 units, which must not be separated
+      csv << [nil, "a#{"\u{1F600}" * 100_000}", (1..200_000).to_a.join(' ')]
+      csv << ['after', nil, 'x']
+    end
+
+    expect(export_csv(import_csv('long_fields.csv', content)) == content).to be true
+  end
+
+  it 'raises an error for long fields when there is no room to split them' do
+    content = "#{(1..1023).map { |i| "c#{i}" }.join(',')}\n#{([''] * 1022).join(',')},#{'a' * 32_768}\n"
+
+    expect { import_csv 'long_field_wide.csv', content }.to raise_error(RuntimeError, /Row 1 has a field longer/)
+  end
+
   describe 'exporting column types other than nvarchar' do
     {
       'tinyint' => %w[255 255],
