@@ -1,5 +1,6 @@
 mod background;
 mod csv_value;
+mod output_file;
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -11,6 +12,7 @@ use std::{
 use background::cancellable;
 use csv::Reader;
 use magnus::{define_module, function, prelude::*};
+use output_file::OutputFile;
 use tiberius::{Client, ColumnData, Config, TokenRow};
 use tokio::net::TcpStream;
 use tokio_util::{compat::Compat, sync::CancellationToken};
@@ -276,7 +278,8 @@ async fn export_csv_file(table_name: String, file_path: String) -> Result<(), Bo
     let columns = query_results.columns().await?.ok_or("Failed to retrieve columns from the query result")?;
     let csv_headers: Vec<String> = columns.iter().map(|col| col.name().to_string()).collect();
 
-    let mut writer = csv::Writer::from_path(file_path)?;
+    let (output_file, file) = OutputFile::create(Path::new(&file_path))?;
+    let mut writer = csv::Writer::from_writer(file);
     writer.write_record(&csv_headers)?;
 
     let mut row_stream = query_results.into_row_stream();
@@ -289,6 +292,8 @@ async fn export_csv_file(table_name: String, file_path: String) -> Result<(), Bo
     }
 
     writer.flush()?;
+    drop(writer);
+    output_file.finish()?;
     Ok(())
 }
 

@@ -253,6 +253,54 @@ RSpec.describe SQLBulkImport do
     end
   end
 
+  describe 'exporting over an existing file' do
+    around do |example|
+      Dir.mktmpdir do |dir|
+        @dir = dir
+        example.run
+      end
+    end
+
+    let(:path) { File.join(@dir, 'export.csv') }
+
+    before { File.write path, 'previous export' }
+
+    it 'keeps the existing file when the export fails part way' do
+      execute_sql 'drop view if exists [failing_view]'
+      execute_sql <<~SQL
+        create view [failing_view] as
+        select 1 / (20000 - n) as x
+        from (select top 30000 row_number() over (order by (select 1)) as n from sys.all_columns a, sys.all_columns b) n
+      SQL
+
+      expect { described_class.export_csv_file 'failing_view', path }.to raise_error(RuntimeError, /Divide by zero/)
+      expect(File.read(path)).to eq 'previous export'
+      expect(Dir.children(@dir)).to eq ['export.csv']
+    end
+
+    it 'keeps the existing file when interrupted' do
+      import_csv 'large_export.csv', "a,b\n#{"1,2\n" * 300_000}"
+
+      expect { Timeout.timeout(0.1) { described_class.export_csv_file 'large_export', path } }
+        .to raise_error(Timeout::Error)
+      expect(File.read(path)).to eq 'previous export'
+      expect(Dir.children(@dir)).to eq ['export.csv']
+    end
+
+    it 'keeps symlinks and permissions when it succeeds' do
+      import_csv 'small_export.csv', "a\n1\n"
+      File.chmod 0o640, path
+      link = File.join(@dir, 'link.csv')
+      File.symlink path, link
+
+      described_class.export_csv_file 'small_export', link
+
+      expect(File.symlink?(link)).to be true
+      expect(File.read(path)).to eq "a\n1\n"
+      expect(File.stat(path).mode & 0o777).to eq 0o640
+    end
+  end
+
   describe 'exporting column types other than nvarchar' do
     {
       'tinyint' => %w[255 255],
