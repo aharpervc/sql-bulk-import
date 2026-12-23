@@ -100,8 +100,8 @@ RSpec.describe SQLBulkImport do
 
   it 'exports tables with brackets in their name' do
     export_path = './spec/fixtures/actual/brackets.csv'
+    execute_sql 'drop table if exists [a[b]]c]'
     execute_sql <<~SQL
-      drop table if exists [a[b]]c];
       create table [a[b]]c] ([x] int);
       insert into [a[b]]c] values (1);
     SQL
@@ -154,8 +154,10 @@ RSpec.describe SQLBulkImport do
     }.each do |type, (literal, expected)|
       it "exports #{type} values and nulls" do
         export_path = './spec/fixtures/actual/column_type.csv'
+        # Drop separately: SQL Server compiles a batch before running any of it, so the insert would
+        # be checked against the column type of the previous example's table
+        execute_sql 'drop table if exists [column_type]'
         execute_sql <<~SQL
-          drop table if exists [column_type];
           create table [column_type] ([id] int identity primary key, [value] #{type} null);
           insert into [column_type] ([value]) values (#{literal}), (null);
         SQL
