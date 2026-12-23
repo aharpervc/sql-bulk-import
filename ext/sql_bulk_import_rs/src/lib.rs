@@ -349,7 +349,7 @@ fn ruby_import_csv_file(
     connection: RHash,
 ) -> Result<String, magnus::Error> {
     let connection = ConnectionSettings::from_hash(ruby, connection)?;
-    background::run(move |cancel| import_csv_file(path, reset_table, connection, cancel))
+    background::run(ruby, move |cancel| import_csv_file(path, reset_table, connection, cancel))
 }
 
 fn ruby_export_csv_file(
@@ -359,7 +359,7 @@ fn ruby_export_csv_file(
     connection: RHash,
 ) -> Result<(), magnus::Error> {
     let connection = ConnectionSettings::from_hash(ruby, connection)?;
-    background::run(move |cancel| async move {
+    background::run(ruby, move |cancel| async move {
         cancellable(&cancel, export_csv_file(table_name, file_path, connection)).await
     })
 }

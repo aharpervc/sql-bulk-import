@@ -14,18 +14,12 @@ use std::{
     time::Duration,
 };
 
+use magnus::Ruby;
 use tokio_util::sync::CancellationToken;
 
 /// How long to wait for cancelled work to stop before raising in Ruby regardless. It normally stops
 /// immediately, but could be stuck in a system call such as reading from a pipe.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How often to return to Ruby while waiting, even without an interrupt.
-///
-/// Before Ruby 3.3, signals are passed on by whichever Ruby thread is idle, or by a helper thread that
-/// Ruby starts for a blocking call if there are no other threads. If the others finish during the
-/// call then nothing does, and Ctrl-C would be ignored, until another call starts the helper.
-const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 struct State<T> {
     result: Option<Result<T, String>>,
@@ -50,7 +44,7 @@ impl<T> Shared<T> {
 /// Signals whose handlers don't raise leave the work running.
 ///
 /// The work must not use Ruby, and owns all its data as it could outlive this call.
-pub fn run<T, F, Fut>(work: F) -> Result<T, magnus::Error>
+pub fn run<T, F, Fut>(ruby: &Ruby, work: F) -> Result<T, magnus::Error>
 where
     T: Send + 'static,
     F: FnOnce(CancellationToken) -> Fut + Send + 'static,
@@ -74,11 +68,11 @@ where
             worker_shared.lock().result = Some(result.map_err(|e| e.to_string()));
             worker_shared.changed.notify_all();
         })
-        .map_err(|e| runtime_error(e.to_string()))?;
+        .map_err(|e| runtime_error(ruby, e.to_string()))?;
 
     loop {
         if let Some(result) = shared.lock().result.take() {
-            return result.map_err(runtime_error);
+            return result.map_err(|message| runtime_error(ruby, message));
         }
         if let Err(interrupt) = wait_for_change(&shared) {
             cancel.cancel();
@@ -100,14 +94,14 @@ pub async fn cancellable<T>(
     }
 }
 
-/// Handles pending interrupts, then waits for a result or another interrupt, but not indefinitely.
+/// Handles pending interrupts, then waits until there is a result or another interrupt.
 /// Returns an error if handling an interrupt raised one.
 fn wait_for_change<T>(shared: &Shared<T>) -> Result<(), magnus::Error> {
     let data = shared as *const Shared<T> as *mut c_void;
 
     // Both functions can raise, which jumps over stack frames without running destructors, so they
-    // must be protected and nothing within the closure can need dropping. The second should not,
-    // but in Ruby 3.1 it can while stopping the thread it uses to call `interrupt`.
+    // must be protected and nothing within the closure can need dropping. The second is not
+    // documented to, but has done in some Ruby versions.
     magnus::rb_sys::protect(|| unsafe {
         rb_sys::rb_thread_check_ints();
         rb_sys::rb_thread_call_without_gvl2(Some(wait::<T>), data, Some(interrupt::<T>), data);
@@ -128,11 +122,9 @@ fn wait_until_stopped<T>(shared: &Shared<T>) {
 
 unsafe extern "C" fn wait<T>(data: *mut c_void) -> *mut c_void {
     let shared = unsafe { &*(data as *const Shared<T>) };
-    let (mut state, _) = shared
+    let mut state = shared
         .changed
-        .wait_timeout_while(shared.lock(), SIGNAL_CHECK_INTERVAL, |state| {
-            state.result.is_none() && !state.interrupted
-        })
+        .wait_while(shared.lock(), |state| state.result.is_none() && !state.interrupted)
         .unwrap_or_else(PoisonError::into_inner);
     state.interrupted = false;
     null_mut()
@@ -166,6 +158,6 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
     }
 }
 
-fn runtime_error(message: String) -> magnus::Error {
-    magnus::Error::new(magnus::exception::runtime_error(), message)
+fn runtime_error(ruby: &Ruby, message: String) -> magnus::Error {
+    magnus::Error::new(ruby.exception_runtime_error(), message)
 }
