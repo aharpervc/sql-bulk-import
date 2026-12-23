@@ -193,6 +193,66 @@ RSpec.describe SQLBulkImport do
     expect { import_csv 'long_field_wide.csv', content }.to raise_error(RuntimeError, /Row 1 has a field longer/)
   end
 
+  describe 'interrupting an import' do
+    let(:content) { "a,b\n#{"1,2\n" * 300_000}" }
+
+    before { import_csv 'interrupted.csv', "a,b\nold,data\n" }
+
+    def elapsed
+      start = Process.clock_gettime Process::CLOCK_MONOTONIC
+      yield
+      Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
+    end
+
+    it 'stops promptly on timeout, keeping the existing table' do
+      duration = elapsed do
+        expect { Timeout.timeout(0.5) { import_csv 'interrupted.csv', content } }.to raise_error(Timeout::Error)
+      end
+
+      expect(duration).to be < 1.5
+      expect(export_csv('interrupted')).to eq "a,b\nold,data\n"
+    end
+
+    it 'stops promptly when the thread is killed, keeping the existing table' do
+      thread = Thread.new { import_csv 'interrupted.csv', content }
+      sleep 0.5
+      thread.kill
+
+      expect(thread.join(1)).to be thread
+      expect(export_csv('interrupted')).to eq "a,b\nold,data\n"
+    end
+
+    it 'carries on when a signal handler does not raise' do
+      signals = 0
+      previous_handler = trap('USR1') { signals += 1 }
+      signaller = Thread.new do
+        5.times do
+          sleep 0.05
+          Process.kill 'USR1', Process.pid
+        end
+      end
+      import_csv 'interrupted.csv', content
+      signaller.join
+
+      expect(signals).to be_positive
+      expect(export_csv('interrupted') == content).to be true
+    ensure
+      trap 'USR1', previous_handler
+    end
+
+    it 'finishes first when interrupts are deferred' do
+      thread = Thread.new do
+        Thread.current.report_on_exception = false
+        Thread.handle_interrupt(ArgumentError => :never) { import_csv 'interrupted.csv', content }
+      end
+      sleep 0.5
+      thread.raise ArgumentError
+
+      expect { thread.join }.to raise_error(ArgumentError)
+      expect(export_csv('interrupted') == content).to be true
+    end
+  end
+
   describe 'exporting column types other than nvarchar' do
     {
       'tinyint' => %w[255 255],

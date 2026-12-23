@@ -4,6 +4,7 @@ require 'rspec'
 require 'fileutils'
 require 'csv'
 require 'open3'
+require 'timeout'
 require 'tmpdir'
 
 RSpec.configure do |config|

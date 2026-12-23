@@ -1,20 +1,19 @@
+mod background;
 mod csv_value;
 
 use std::{
-    any::Any,
     collections::{BTreeSet, HashSet},
     error::Error,
     fs::File,
-    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
 };
 
+use background::cancellable;
 use csv::Reader;
-use lucchetto::without_gvl;
 use magnus::{define_module, function, prelude::*};
 use tiberius::{Client, ColumnData, Config, TokenRow};
 use tokio::net::TcpStream;
-use tokio_util::compat::Compat;
+use tokio_util::{compat::Compat, sync::CancellationToken};
 
 const DEFAULT_PORT: &str = "1433";
 const MAX_IDENTIFIER_LENGTH: usize = 128;
@@ -43,14 +42,11 @@ async fn create_database_connection() -> Result<DatabaseClient, Box<dyn Error>> 
     Ok(client)
 }
 
-fn import_csv_file_blocking(path: String, reset_table: bool) -> Result<String, Box<dyn Error>> {
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
-        import_csv_file(path, reset_table).await
-    })
-}
-
-async fn import_csv_file(path: String, reset_table: bool) -> Result<String, Box<dyn Error>> {
+async fn import_csv_file(
+    path: String,
+    reset_table: bool,
+    cancel: CancellationToken,
+) -> Result<String, Box<dyn Error>> {
     let file_stem = Path::new(&path)
         .file_stem()
         .and_then(|name| name.to_str())
@@ -64,13 +60,18 @@ async fn import_csv_file(path: String, reset_table: bool) -> Result<String, Box<
 
     let mut csv_reader = Reader::from_path(&path)?;
     let column_names = column_names(csv_reader.headers()?)?;
-    let mut client = create_database_connection().await?;
+    let mut client = cancellable(&cancel, async {
+        let mut client = create_database_connection().await?;
+        if !reset_table {
+            check_table_does_not_exist(&mut client, &safe_table_name).await?;
+        }
+        load_staging_table(&mut client, &mut csv_reader, column_names.len()).await?;
+        create_table_from_staging(&mut client, &safe_table_name, &column_names, reset_table).await?;
+        Ok(client)
+    }).await?;
 
-    if !reset_table {
-        check_table_does_not_exist(&mut client, &safe_table_name).await?;
-    }
-    load_staging_table(&mut client, &mut csv_reader, column_names.len()).await?;
-    create_table_from_staging(&mut client, &safe_table_name, &column_names, reset_table).await?;
+    // Cancelling before this point closes the connection, which rolls everything back. Committing is
+    // not cancellable as there would be no way to know whether it had taken effect.
     execute(&mut client, "commit transaction").await?;
 
     Ok(safe_table_name)
@@ -258,13 +259,6 @@ async fn create_table_from_staging(
     )).await
 }
 
-fn export_csv_file_blocking(table_name: String, file_path: String) -> Result<(), Box<dyn Error>> {
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
-        export_csv_file(table_name, file_path).await
-    })
-}
-
 async fn export_csv_file(table_name: String, file_path: String) -> Result<(), Box<dyn Error>> {
     if table_name.is_empty() {
         return Err("Missing required parameter value: table_name".into());
@@ -356,55 +350,14 @@ fn replace_invalid_chars(name: &str) -> String {
     }
 }
 
-// Code running without the GVL is called through an `extern "C"` function, which a panic can't
-// unwind through: it would abort the whole Ruby process. Convert panics to errors before that.
-fn catch_panic<T>(f: impl FnOnce() -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
-    catch_unwind(AssertUnwindSafe(f))
-        .unwrap_or_else(|payload| Err(format!("Internal error: {}", panic_message(&*payload)).into()))
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        message
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message
-    } else {
-        "unknown panic"
-    }
-}
-
-#[without_gvl]
-fn import_csv_file_without_gvl(path: String, reset_table: i32) -> String {
-    match catch_panic(|| import_csv_file_blocking(path, reset_table != 0)) {
-        Ok(table_name) => table_name,
-        Err(e) => format!("ERROR: {e}"),
-    }
-}
-
-#[without_gvl]
-fn export_csv_file_without_gvl(table_name: String, file_path: String) -> String {
-    match catch_panic(|| export_csv_file_blocking(table_name, file_path)) {
-        Ok(()) => "SUCCESS".to_string(),
-        Err(e) => format!("ERROR: {e}"),
-    }
-}
-
 fn ruby_import_csv_file(path: String, reset_table: bool) -> Result<String, magnus::Error> {
-    let result = import_csv_file_without_gvl(path, if reset_table { 1 } else { 0 });
-    if result.starts_with("ERROR: ") {
-        Err(magnus::Error::new(magnus::exception::runtime_error(), result.strip_prefix("ERROR: ").unwrap().to_string()))
-    } else {
-        Ok(result)
-    }
+    background::run(move |cancel| import_csv_file(path, reset_table, cancel))
 }
 
 fn ruby_export_csv_file(table_name: String, file_path: String) -> Result<(), magnus::Error> {
-    let result = export_csv_file_without_gvl(table_name, file_path);
-    if result.starts_with("ERROR: ") {
-        Err(magnus::Error::new(magnus::exception::runtime_error(), result.strip_prefix("ERROR: ").unwrap().to_string()))
-    } else {
-        Ok(())
-    }
+    background::run(move |cancel| async move {
+        cancellable(&cancel, export_csv_file(table_name, file_path)).await
+    })
 }
 
 #[magnus::init]
