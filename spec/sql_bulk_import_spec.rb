@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require_relative '../lib/sql-bulk-import'
 require 'spec_helper'
 require 'debug'
 

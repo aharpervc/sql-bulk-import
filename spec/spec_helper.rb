@@ -6,6 +6,7 @@ require 'csv'
 require 'open3'
 require 'timeout'
 require 'tmpdir'
+require_relative '../lib/sql-bulk-import'
 
 RSpec.configure do |config|
   config.expect_with :rspec do |expectations|
@@ -21,8 +22,22 @@ RSpec.configure do |config|
   config.disable_monkey_patching!
   config.default_formatter = 'doc' if config.files_to_run.one?
 
+  config.before { configure_test_database }
+
   config.order = :random
   Kernel.srand config.seed
+end
+
+def configure_test_database
+  SQLBulkImport.configure do |config|
+    config.host = 'localhost'
+    config.port = 1433
+    config.database = 'test_database'
+    config.user = 'sa'
+    config.password = 'Testing123@@'
+    config.ca_certificate = nil
+    config.trust_server_certificate = true
+  end
 end
 
 def export_csv_file_path(import_csv_file_path)

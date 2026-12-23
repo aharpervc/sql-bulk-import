@@ -16,6 +16,14 @@ A Ruby gem to bulk import CSV files to database tables
 ```ruby
 require 'sql-bulk-import'
 
+SQLBulkImport.configure do |config|
+  config.host = 'db.example.com'             # Default: localhost
+  config.port = 1433                         # Default: 1433
+  config.database = 'my_database'
+  config.user = ENV.fetch('DB_USER')
+  config.password = ENV.fetch('DB_PASSWORD')
+end
+
 # Creates a table named after the file and returns its name, here "students".
 # Pass true to replace an existing table, or false to raise an error if there is one.
 table_name = SQLBulkImport.import_csv_file('path/to/students.csv', true)
@@ -23,12 +31,19 @@ table_name = SQLBulkImport.import_csv_file('path/to/students.csv', true)
 SQLBulkImport.export_csv_file(table_name, 'path/to/export.csv')
 ```
 
+Connections are always encrypted, and the server's certificate must be valid for `host`. If it was not issued by an authority the operating system trusts, set one of:
+
+- `config.ca_certificate`: path to the `.pem`, `.crt` or `.der` file of the authority that issued it, containing a single certificate.
+- `config.trust_server_certificate = true`: accept any certificate. This doesn't protect against another server impersonating yours, so only use it for local development.
+
+Good to know:
+
 - Characters other than ASCII letters and digits in table and column names become underscores, so `a-b.csv` and `a_b.csv` import to the same table.
 - All columns are `nvarchar(max)`, and empty fields are imported as null.
 - An import either completes or leaves the database as it was, including when it is interrupted by a timeout or Ctrl-C. If the interrupt arrives just as the import is being committed, it can still raise after the import has succeeded.
 - Imports are staged in `tempdb`, which needs enough space for the data.
 - Files with fields longer than 32,767 characters need SQL Server 2017 or later, and at most 1,022 columns.
-- Errors are raised as `RuntimeError`.
+- Errors are raised as `RuntimeError`, or its subclass `SQLBulkImport::ConfigurationError` for invalid settings.
 
 ### Development
 

@@ -1,4 +1,5 @@
 mod background;
+mod connection;
 mod csv_value;
 mod output_file;
 
@@ -10,14 +11,13 @@ use std::{
 };
 
 use background::cancellable;
+use connection::{ConnectionSettings, DatabaseClient};
 use csv::Reader;
-use magnus::{define_module, function, prelude::*};
+use magnus::{RHash, Ruby, function, prelude::*};
 use output_file::OutputFile;
-use tiberius::{Client, ColumnData, Config, TokenRow};
-use tokio::net::TcpStream;
-use tokio_util::{compat::Compat, sync::CancellationToken};
+use tiberius::{ColumnData, TokenRow};
+use tokio_util::sync::CancellationToken;
 
-const DEFAULT_PORT: &str = "1433";
 const MAX_IDENTIFIER_LENGTH: usize = 128;
 const MAX_COLUMNS: usize = 1024;
 /// tiberius limits bulk loaded values to 65,535 bytes of UTF-16, even for nvarchar(max)
@@ -26,27 +26,10 @@ const STAGING_TABLE: &str = "#sql_bulk_import";
 /// Columns the staging table has in addition to those from the CSV
 const STAGING_COLUMNS: usize = 2;
 
-type DatabaseClient = Client<Compat<TcpStream>>;
-
-async fn create_database_connection() -> Result<DatabaseClient, Box<dyn Error>> {
-    let mut config = Config::new();
-    config.host("localhost");
-    config.port(DEFAULT_PORT.parse::<u16>()?);
-    config.database("test_database");
-    config.authentication(tiberius::AuthMethod::sql_server("sa", "Testing123@@"));
-    config.encryption(tiberius::EncryptionLevel::On);
-    config.trust_cert();
-
-    let tcp = TcpStream::connect(config.get_addr()).await?;
-    tcp.set_nodelay(true)?;
-
-    let client = Client::connect(config, <TcpStream as tokio_util::compat::TokioAsyncWriteCompatExt>::compat_write(tcp)).await?;
-    Ok(client)
-}
-
 async fn import_csv_file(
     path: String,
     reset_table: bool,
+    connection: ConnectionSettings,
     cancel: CancellationToken,
 ) -> Result<String, Box<dyn Error>> {
     let file_stem = Path::new(&path)
@@ -63,7 +46,7 @@ async fn import_csv_file(
     let mut csv_reader = Reader::from_path(&path)?;
     let column_names = column_names(csv_reader.headers()?)?;
     let mut client = cancellable(&cancel, async {
-        let mut client = create_database_connection().await?;
+        let mut client = connection.connect().await?;
         if !reset_table {
             check_table_does_not_exist(&mut client, &safe_table_name).await?;
         }
@@ -261,7 +244,11 @@ async fn create_table_from_staging(
     )).await
 }
 
-async fn export_csv_file(table_name: String, file_path: String) -> Result<(), Box<dyn Error>> {
+async fn export_csv_file(
+    table_name: String,
+    file_path: String,
+    connection: ConnectionSettings,
+) -> Result<(), Box<dyn Error>> {
     if table_name.is_empty() {
         return Err("Missing required parameter value: table_name".into());
     }
@@ -269,7 +256,7 @@ async fn export_csv_file(table_name: String, file_path: String) -> Result<(), Bo
         return Err("Missing required parameter value: file_path".into());
     }
 
-    let mut client = create_database_connection().await?;
+    let mut client = connection.connect().await?;
 
     // Only the closing bracket needs escaping within a bracketed identifier
     let safe_table_name = table_name.replace("]", "]]");
@@ -355,20 +342,33 @@ fn replace_invalid_chars(name: &str) -> String {
     }
 }
 
-fn ruby_import_csv_file(path: String, reset_table: bool) -> Result<String, magnus::Error> {
-    background::run(move |cancel| import_csv_file(path, reset_table, cancel))
+fn ruby_import_csv_file(
+    ruby: &Ruby,
+    path: String,
+    reset_table: bool,
+    connection: RHash,
+) -> Result<String, magnus::Error> {
+    let connection = ConnectionSettings::from_hash(ruby, connection)?;
+    background::run(move |cancel| import_csv_file(path, reset_table, connection, cancel))
 }
 
-fn ruby_export_csv_file(table_name: String, file_path: String) -> Result<(), magnus::Error> {
+fn ruby_export_csv_file(
+    ruby: &Ruby,
+    table_name: String,
+    file_path: String,
+    connection: RHash,
+) -> Result<(), magnus::Error> {
+    let connection = ConnectionSettings::from_hash(ruby, connection)?;
     background::run(move |cancel| async move {
-        cancellable(&cancel, export_csv_file(table_name, file_path)).await
+        cancellable(&cancel, export_csv_file(table_name, file_path, connection)).await
     })
 }
 
+// The public methods are defined in Ruby and pass the connection settings to these
 #[magnus::init]
-fn init() -> Result<(), magnus::Error> {
-    let module = define_module("SQLBulkImport")?;
-    module.define_singleton_method("import_csv_file", function!(ruby_import_csv_file, 2))?;
-    module.define_singleton_method("export_csv_file", function!(ruby_export_csv_file, 2))?;
+fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
+    let module = ruby.define_module("SQLBulkImport")?;
+    module.define_singleton_method("native_import_csv_file", function!(ruby_import_csv_file, 3))?;
+    module.define_singleton_method("native_export_csv_file", function!(ruby_export_csv_file, 3))?;
     Ok(())
 }
