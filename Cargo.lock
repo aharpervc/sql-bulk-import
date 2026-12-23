@@ -649,12 +649,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ruby"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40c529293fa071f7ca620fb0fa24dbe7e56985be45e624d2e0c5b307f7a33993"
-
-[[package]]
 name = "rustc-demangle"
 version = "0.1.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -855,7 +849,6 @@ dependencies = [
  "futures-util",
  "lucchetto",
  "magnus",
- "ruby",
  "serde",
  "serde_json",
  "tiberius",
