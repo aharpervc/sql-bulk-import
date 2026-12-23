@@ -3,4 +3,4 @@
 require 'mkmf'
 require 'rb_sys/mkmf'
 
-create_rust_makefile('sql_bulk_import_rs')
+create_rust_makefile('sql-bulk-import/sql_bulk_import_rs')
