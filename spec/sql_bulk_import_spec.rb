@@ -84,4 +84,13 @@ RSpec.describe SQLBulkImport do
       described_class.import_csv_file import_csv_file_path, true
     end.not_to raise_error
   end
+
+  it 'raises an error instead of aborting the process when the Rust code panics' do
+    # tiberius panics on column types it does not support, such as sql_variant
+    execute_sql 'drop table if exists [unsupported_type]; create table [unsupported_type] ([a] sql_variant)'
+
+    expect do
+      described_class.export_csv_file 'unsupported_type', './spec/fixtures/actual/unsupported_type.csv'
+    end.to raise_error(RuntimeError, /Internal error/)
+  end
 end

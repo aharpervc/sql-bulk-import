@@ -1,4 +1,10 @@
-use std::{collections::HashSet, error::Error, path::Path};
+use std::{
+    any::Any,
+    collections::HashSet,
+    error::Error,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+};
 
 use csv::Reader;
 use lucchetto::without_gvl;
@@ -166,9 +172,26 @@ fn replace_invalid_chars(name: &str) -> String {
     }
 }
 
+// Code running without the GVL is called through an `extern "C"` function, which a panic can't
+// unwind through: it would abort the whole Ruby process. Convert panics to errors before that.
+fn catch_panic<T>(f: impl FnOnce() -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
+    catch_unwind(AssertUnwindSafe(f))
+        .unwrap_or_else(|payload| Err(format!("Internal error: {}", panic_message(&*payload)).into()))
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message
+    } else {
+        "unknown panic"
+    }
+}
+
 #[without_gvl]
 fn import_csv_file_without_gvl(path: String, reset_table: i32) -> String {
-    match import_csv_file_blocking(path, reset_table != 0) {
+    match catch_panic(|| import_csv_file_blocking(path, reset_table != 0)) {
         Ok(table_name) => table_name,
         Err(e) => format!("ERROR: {e}"),
     }
@@ -176,7 +199,7 @@ fn import_csv_file_without_gvl(path: String, reset_table: i32) -> String {
 
 #[without_gvl]
 fn export_csv_file_without_gvl(table_name: String, file_path: String) -> String {
-    match export_csv_file_blocking(table_name, file_path) {
+    match catch_panic(|| export_csv_file_blocking(table_name, file_path)) {
         Ok(()) => "SUCCESS".to_string(),
         Err(e) => format!("ERROR: {e}"),
     }

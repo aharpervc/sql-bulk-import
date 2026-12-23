@@ -3,6 +3,7 @@
 require 'rspec'
 require 'fileutils'
 require 'csv'
+require 'open3'
 
 RSpec.configure do |config|
   config.expect_with :rspec do |expectations|
@@ -47,4 +48,13 @@ def generate_csv_file(column_count, row_count)
   end
 
   file_path
+end
+
+# Runs SQL in the test container, for database objects the gem can't create itself
+def execute_sql(sql)
+  output, status = Open3.capture2e(
+    'docker', 'exec', ENV.fetch('CONTAINER_NAME', 'mssql'), '/opt/mssql-tools18/bin/sqlcmd',
+    '-S', 'localhost', '-U', 'sa', '-P', 'Testing123@@', '-C', '-b', '-d', 'test_database', '-Q', sql
+  )
+  raise "SQL failed: #{output}" unless status.success?
 end
