@@ -113,6 +113,19 @@ RSpec.describe SQLBulkImport do
     FileUtils.rm_f export_path
   end
 
+  it 'imports headers that only differ by case' do
+    table_name = import_csv 'header_case.csv', "Name,name,NAME\n1,2,3\n"
+
+    expect(export_csv(table_name)).to eq "Name,name_2,NAME_3\n1,2,3\n"
+  end
+
+  it 'raises an error for names SQL Server would not accept' do
+    expect { import_csv ' .csv', "a\n1\n" }.to raise_error(RuntimeError, /blank file name/)
+    expect { import_csv "#{'a' * 129}.csv", "a\n1\n" }.to raise_error(RuntimeError, /longer than 128 characters/)
+    expect { import_csv 'long_header.csv', "#{'a' * 129}\n1\n" }
+      .to raise_error(RuntimeError, /longer than 128 characters/)
+  end
+
   describe 'exporting column types other than nvarchar' do
     {
       'tinyint' => %w[255 255],

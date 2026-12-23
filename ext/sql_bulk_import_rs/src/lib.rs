@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 use tokio_util::compat::Compat;
 
 const DEFAULT_PORT: &str = "1433";
+const MAX_IDENTIFIER_LENGTH: usize = 128;
 
 async fn create_database_connection() -> Result<Client<Compat<TcpStream>>, Box<dyn Error>> {
     let mut config = Config::new();
@@ -47,7 +48,13 @@ async fn import_csv_file(path: String, reset_table: bool) -> Result<String, Box<
         .ok_or_else(|| format!("Import path has no file name: {path:?}"))?;
     let safe_table_name = replace_invalid_chars(file_stem);
 
+    if safe_table_name.is_empty() {
+        return Err(format!("Import path has a blank file name: {path:?}").into());
+    }
+    check_identifier_length(&safe_table_name)?;
+
     let mut csv_reader = Reader::from_path(&path)?;
+    let column_names = column_names(csv_reader.headers()?)?;
     let mut client = create_database_connection().await?;
 
     if reset_table {
@@ -55,10 +62,14 @@ async fn import_csv_file(path: String, reset_table: bool) -> Result<String, Box<
         client.simple_query(&drop_table_statement).await?;
     }
 
+    let column_definitions: Vec<String> = column_names
+        .iter()
+        .map(|name| format!("[{name}] nvarchar(max) null"))
+        .collect();
     let create_table_statement = format!(
         "create table [{}] ({})",
         safe_table_name,
-        column_definition_sql(csv_reader.headers()?)?.join(", ")
+        column_definitions.join(", ")
     );
     client.simple_query(&create_table_statement).await?;
 
@@ -121,33 +132,41 @@ async fn export_csv_file(table_name: String, file_path: String) -> Result<(), Bo
     Ok(())
 }
 
-fn column_definition_sql(headers: &csv::StringRecord) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+/// Turns CSV headers into valid column names, which SQL Server compares case insensitively by
+/// default.
+fn column_names(headers: &csv::StringRecord) -> Result<Vec<String>, Box<dyn Error>> {
     if headers.is_empty() {
         return Err("No column names found in CSV file".into());
     }
 
-    let mut column_names = HashSet::new();
-    let mut column_definitions = vec![];
+    let mut used_names = HashSet::new();
+    let mut column_names = vec![];
 
     for (i, header) in headers.iter().enumerate() {
-        let safe_header_name = replace_invalid_chars(header);
-        let safe_header_name = if safe_header_name.is_empty() {
-            format!("column_{}", i + 1)
-        } else {
-            safe_header_name.clone()
-        };
+        let mut safe_name = replace_invalid_chars(header);
+        if safe_name.is_empty() {
+            safe_name = format!("column_{}", i + 1);
+        }
 
-        let mut unique_column_name = safe_header_name.clone();
+        let mut unique_name = safe_name.clone();
         let mut counter = i;
-        while !column_names.insert(unique_column_name.clone()) {
-            unique_column_name = format!("{}_{}", safe_header_name, counter + 1);
+        while !used_names.insert(unique_name.to_ascii_lowercase()) {
+            unique_name = format!("{}_{}", safe_name, counter + 1);
             counter += 1;
         }
 
-        column_definitions.push(format!("[{}] nvarchar(max) null", unique_column_name));
+        check_identifier_length(&unique_name)?;
+        column_names.push(unique_name);
     }
 
-    Ok(column_definitions)
+    Ok(column_names)
+}
+
+fn check_identifier_length(name: &str) -> Result<(), Box<dyn Error>> {
+    if name.len() > MAX_IDENTIFIER_LENGTH {
+        return Err(format!("Name is longer than {MAX_IDENTIFIER_LENGTH} characters: {name}").into());
+    }
+    Ok(())
 }
 
 fn replace_invalid_chars(name: &str) -> String {

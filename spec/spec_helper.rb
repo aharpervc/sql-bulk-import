@@ -4,6 +4,7 @@ require 'rspec'
 require 'fileutils'
 require 'csv'
 require 'open3'
+require 'tmpdir'
 
 RSpec.configure do |config|
   config.expect_with :rspec do |expectations|
@@ -57,4 +58,22 @@ def execute_sql(sql)
     '-S', 'localhost', '-U', 'sa', '-P', 'Testing123@@', '-C', '-b', '-d', 'test_database', '-Q', sql
   )
   raise "SQL failed: #{output}" unless status.success?
+end
+
+# Imports CSV content through a file of the given name, returning the resulting table name
+def import_csv(name, content, reset: true)
+  Dir.mktmpdir do |dir|
+    path = File.join(dir, name)
+    File.binwrite path, content
+    SQLBulkImport.import_csv_file path, reset
+  end
+end
+
+# Exports a table and returns the CSV content
+def export_csv(table_name)
+  Dir.mktmpdir do |dir|
+    path = File.join(dir, 'export.csv')
+    SQLBulkImport.export_csv_file table_name, path
+    File.read path
+  end
 end
