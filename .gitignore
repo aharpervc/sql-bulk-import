@@ -1,5 +1,6 @@
 .DS_Store
 lib/sql-bulk-import/sql_bulk_import_rs.bundle
+lib/sql-bulk-import/sql_bulk_import_rs.so
 Gemfile.lock
 spec/fixtures/actual
 !spec/fixtures/actual/.keep
