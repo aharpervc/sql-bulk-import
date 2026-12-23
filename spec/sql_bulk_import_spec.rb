@@ -98,6 +98,21 @@ RSpec.describe SQLBulkImport do
     end.to raise_error(RuntimeError, /Internal error/)
   end
 
+  it 'exports tables with brackets in their name' do
+    export_path = './spec/fixtures/actual/brackets.csv'
+    execute_sql <<~SQL
+      drop table if exists [a[b]]c];
+      create table [a[b]]c] ([x] int);
+      insert into [a[b]]c] values (1);
+    SQL
+
+    described_class.export_csv_file 'a[b]c', export_path
+
+    expect(File.read(export_path)).to eq "x\n1\n"
+  ensure
+    FileUtils.rm_f export_path
+  end
+
   describe 'exporting column types other than nvarchar' do
     {
       'tinyint' => %w[255 255],

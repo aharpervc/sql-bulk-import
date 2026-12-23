@@ -98,7 +98,8 @@ async fn export_csv_file(table_name: String, file_path: String) -> Result<(), Bo
 
     let mut client = create_database_connection().await?;
 
-    let safe_table_name = table_name.replace("]", "]]").replace("[", "[[");
+    // Only the closing bracket needs escaping within a bracketed identifier
+    let safe_table_name = table_name.replace("]", "]]");
     let mut query_results = client.simple_query(&format!("select * from [{}]", safe_table_name)).await?;
 
     let columns = query_results.columns().await?.ok_or("Failed to retrieve columns from the query result")?;
