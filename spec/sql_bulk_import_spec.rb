@@ -53,6 +53,14 @@ RSpec.describe SQLBulkImport do
     end.to raise_error(RuntimeError, /No such file or directory/)
   end
 
+  ['', '/', '..'].each do |path|
+    it "raises an error when the import path has no file name (#{path.inspect})" do
+      expect do
+        described_class.import_csv_file path, false
+      end.to raise_error(RuntimeError, /Import path has no file name/)
+    end
+  end
+
   it "raises an error when the database table doesn't exist" do
     expect do
       described_class.export_csv_file 'does_not_exist', './spec/fixtures/actual/does_not_exist.csv'

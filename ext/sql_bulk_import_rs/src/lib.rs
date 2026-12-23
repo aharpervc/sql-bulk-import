@@ -36,7 +36,7 @@ async fn import_csv_file(path: String, reset_table: bool) -> Result<String, Box<
     let file_stem = Path::new(&path)
         .file_stem()
         .and_then(|name| name.to_str())
-        .unwrap();
+        .ok_or_else(|| format!("Import path has no file name: {path:?}"))?;
     let safe_table_name = replace_invalid_chars(file_stem);
 
     let mut csv_reader = Reader::from_path(&path)?;
