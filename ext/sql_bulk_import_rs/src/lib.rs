@@ -1,3 +1,5 @@
+mod csv_value;
+
 use std::{
     any::Any,
     collections::HashSet,
@@ -109,12 +111,8 @@ async fn export_csv_file(table_name: String, file_path: String) -> Result<(), Bo
     while let Some(row) = futures_util::stream::TryStreamExt::try_next(&mut row_stream).await? {
         let record: Vec<String> = row
             .into_iter()
-            .map(|col| match col {
-                ColumnData::String(Some(value)) => value.to_string(),
-                ColumnData::String(None) => String::new(),
-                _ => String::new(),
-            })
-            .collect();
+            .map(csv_value::to_csv_value)
+            .collect::<Result<_, _>>()?;
         writer.write_record(&record)?;
     }
 

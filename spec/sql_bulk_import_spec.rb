@@ -93,4 +93,47 @@ RSpec.describe SQLBulkImport do
       described_class.export_csv_file 'unsupported_type', './spec/fixtures/actual/unsupported_type.csv'
     end.to raise_error(RuntimeError, /Internal error/)
   end
+
+  describe 'exporting column types other than nvarchar' do
+    {
+      'tinyint' => %w[255 255],
+      'smallint' => %w[-32768 -32768],
+      'int' => %w[-42 -42],
+      'bigint' => %w[9223372036854775807 9223372036854775807],
+      'real' => %w[1.5 1.5],
+      'float' => %w[-0.1 -0.1],
+      'bit' => %w[1 1],
+      'decimal(5, 2)' => %w[1.50 1.50],
+      'decimal(6, 3)' => %w[-0.050 -0.050],
+      'decimal(38, 0)' => %w[-99999999999999999999999999999999999999 -99999999999999999999999999999999999999],
+      'money' => %w[-12.34 -12.34],
+      'varchar(10)' => %w['abc' abc],
+      'uniqueidentifier' => %w['6F9619FF-8B86-D011-B42D-00C04FC964FF' 6F9619FF-8B86-D011-B42D-00C04FC964FF],
+      'varbinary(4)' => %w[0x00FF10 0x00FF10],
+      'xml' => %w['<a>1</a>' <a>1</a>],
+      'date' => %w['0001-01-01' 0001-01-01],
+      'time(3)' => %w['23:59:59.007' 23:59:59.007],
+      'time(0)' => %w['01:02:03' 01:02:03],
+      'datetime' => ["'1899-12-31T23:59:59.997'", '1899-12-31 23:59:59.997'],
+      'smalldatetime' => ["'2026-01-02T03:04:00'", '2026-01-02 03:04:00'],
+      'datetime2(7)' => ["'9999-12-31T23:59:59.9999999'", '9999-12-31 23:59:59.9999999'],
+      'datetimeoffset(2)' => ["'2026-01-01T01:30:00.25+05:30'", '2026-01-01 01:30:00.25 +05:30'],
+      'datetimeoffset(0)' => ["'2025-12-31T22:00:00-03:30'", '2025-12-31 22:00:00 -03:30'],
+    }.each do |type, (literal, expected)|
+      it "exports #{type} values and nulls" do
+        export_path = './spec/fixtures/actual/column_type.csv'
+        execute_sql <<~SQL
+          drop table if exists [column_type];
+          create table [column_type] ([id] int identity primary key, [value] #{type} null);
+          insert into [column_type] ([value]) values (#{literal}), (null);
+        SQL
+
+        described_class.export_csv_file 'column_type', export_path
+
+        expect(CSV.read(export_path)).to eq [%w[id value], ['1', expected], ['2', nil]]
+      ensure
+        FileUtils.rm_f export_path
+      end
+    end
+  end
 end
